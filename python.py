@@ -472,7 +472,7 @@ def run_streamlit():
         col.metric(label,f'{value:,}')
     st.caption(f'Report date: {format_day(today())} · Pakistan Time · {pending_count:,} ERP transactions pending')
     tx_cols=['Transaction ID','Pakistan Time','Location','Action','Item code','Quantity','ERP status']
-    ops,inv_tab,hist_tab,reports,erp,flow,ai=st.tabs(['Warehouse Operations','Current Inventory','Transaction History','Daily Stock Reports','ERP Export','Workflow','AI Assistant'])
+    ops,erp,flow,ai=st.tabs(['Warehouse Operations','ERP Export','Workflow','AI Assistant'])
     with ops:
         left,right=st.columns([3,2])
         with left:
@@ -499,32 +499,6 @@ def run_streamlit():
                 st.caption('Counting records the physical quantity without changing inventory balances.')
         st.subheader('Recent transactions')
         tbl(visible_history(history(limit=15)),tx_cols)
-    with inv_tab:
-        st.subheader('Current inventory')
-        a,b=st.columns(2); l=a.text_input('Location filter',key='inv_loc'); i=b.text_input('Item code filter',key='inv_item')
-        try:
-            rows=inventory(l,i); st.caption(f'{len(rows)} records · {sum(r[2] for r in rows):,} units'); tbl(rows,['Location','Item code','Available stock'])
-        except ValueError as exc: st.error(str(exc))
-    with hist_tab:
-        st.subheader('Transaction history')
-        a,b,c,d=st.columns(4)
-        hday=a.date_input('Date (optional)',value=None,key='hist_day',format='DD-MM-YYYY'); hl=b.text_input('Location',key='hist_loc'); hi=c.text_input('Item code',key='hist_item'); ha=d.selectbox('Action',['All',*ACTIONS],key='hist_action')
-        try: tbl(visible_history(history(hday.isoformat() if hday else '',hl,hi,ha)),tx_cols)
-        except ValueError as exc: st.error(str(exc))
-        st.caption('Latest 500 matching transactions. Use filters to find earlier records.')
-    with reports:
-        st.subheader('Daily stock report')
-        a,b,c,d=st.columns(4)
-        rd=a.date_input('Report date',value=now().date(),key='report_date',format='DD-MM-YYYY'); rl=b.text_input('Location',key='report_loc'); ri=c.text_input('Item code',key='report_item'); ra=d.selectbox('Action',['All',*ACTIONS],key='report_action')
-        try:
-            rows=daily(rd.isoformat(),rl,ri,ra)
-            rec=sum(r[4] for r in rows); dis=sum(r[5] for r in rows); close=sum(r[8] for r in rows)
-            a,b,c=st.columns(3); a.metric('Received',f'{rec:,}'); b.metric('Dispatched',f'{dis:,}'); c.metric('Closing stock',f'{close:,}')
-            tbl(visible_report(rows),REPORT_COLUMNS)
-            st.caption('Blank physical count means no count was recorded; closing stock is opening + receipts − dispatches.')
-            st.bar_chart(pd.DataFrame({'Movement':['Received','Dispatched'],'Units':[rec,dis]}).set_index('Movement'))
-            st.download_button('Download internal daily report',csv_bytes(REPORT_COLUMNS,visible_report(rows)),f'daily-stock-{rd.isoformat()}.csv','text/csv',key='internal_csv',on_click='ignore')
-        except ValueError as exc: st.error(str(exc))
     with erp:
         st.subheader('ERP export')
         st.info('Select pending transactions, preview, then authorize. CSV creation does not transmit data to an ERP.')

@@ -1,4 +1,4 @@
-"""Warehouse WMS | Run: python python.py | Test: python python.py --self-test."""
+"""Warehouse WMS | Run: streamlit run python.py | Test: python python.py --self-test."""
 import os
 import sys
 import csv
@@ -320,222 +320,230 @@ def submit_entry(state,item,qty):
     return s,result
 
 
-def make_ui():
-    import gradio as gr
+
+def run_streamlit():
+    import streamlit as st
     import pandas as pd
-    from matplotlib.figure import Figure
-    from matplotlib.ticker import MaxNLocator
+    st.set_page_config(page_title='Warehouse WMS',page_icon='📦',layout='wide')
+    # Access root-level deployment secrets without requiring a local secrets file.
+    # Streamlit also exposes root-level secrets as environment variables.
+    for key in ('GROQ_API_KEY','GROQ_MODEL','ERP_SUPERVISOR_PASSWORD','WMS_DB_PATH'):
+        if not os.getenv(key):
+            try:
+                value = st.secrets.get(key)
+                if value: os.environ[key] = str(value)
+            except (FileNotFoundError, KeyError):
+                pass
+    global DB
+    DB = Path(os.getenv('WMS_DB_PATH','warehouse.sqlite3')).expanduser().resolve()
+    try:
+        init_db()
+    except (OSError,sqlite3.Error):
+        st.error('Cannot initialize warehouse storage. Check WMS_DB_PATH and directory permissions.')
+        st.stop()
 
-    tx_headers = ['Transaction ID','Saudi Time (+03:00)','Location','Action','Item Code','Quantity','Expected at Count','Variance','ERP Status']
-    inv_headers = ['Location','Item Code','Available Stock']
-    batch_headers = ['Batch ID','Created (Saudi Time)','Transactions','Status']
-    audit_headers = ['Saudi Time','Event','Details']
-    def frame(rows, cols): return pd.DataFrame(rows,columns=cols)
-    def work(s):
-        l = f'🔒 {s["location"]}' if s['location'] else '🔓 Not set'
-        a = f'🔒 {s["action"]}' if s['action'] else '🔓 Not set'
-        ready = 'Ready to enter items' if s['location'] and s['action'] else 'Waiting for both locks'
-        with connection() as c: pending = c.execute('SELECT COUNT(*) FROM transactions WHERE status=?',(PENDING,)).fetchone()[0]
-        return f'### Session workflow\n**1. Location:** {l}  \n**2. Action:** {a}  \n**3. Item entry:** {ready}  \n**4. Saved this session:** {s["completed"]}  \n**5. ERP:** {pending} pending transactions · supervisor approval required'
-    css = '''.gradio-container{max-width:1250px!important;margin:auto!important} #hero{background:#12354b;color:white;border-radius:16px;padding:22px 26px;margin-bottom:12px} #hero h1{color:white;margin:0;font-size:28px} #hero p{color:#d6e8f1;margin:6px 0 0} .panel{border-radius:14px!important} footer{display:none!important} #workflow{padding:14px;border:1px solid #a9c4cf;border-radius:12px} #addqty{min-height:52px}'''
-    with gr.Blocks(title='Warehouse WMS | Saudi Arabia',theme=gr.themes.Soft(primary_hue='teal',secondary_hue='slate'),css=css,analytics_enabled=False,delete_cache=(3600,3600)) as demo:
-        state = gr.State(value=new_session)
-        approved_preview = gr.State([])
-        gr.HTML('<div id="hero"><h1>Warehouse Management System</h1><p>Stock operations · Saudi Arabia (AST / UTC+3)</p></div>')
-        with gr.Tabs():
-            with gr.Tab('Warehouse Operations'):
-                with gr.Row():
-                    with gr.Column(scale=3):
-                        with gr.Group(elem_classes=['panel']):
-                            gr.Markdown('### 1. Warehouse location')
-                            with gr.Row():
-                                loc = gr.Textbox(label='Location',placeholder='e.g. RIYADH-A01',scale=4,max_length=80)
-                                lset = gr.Button('SET',variant='primary',scale=1,min_width=85)
-                                lreset = gr.Button('RESET',interactive=False,scale=1,min_width=85)
-                            gr.Markdown('### 2. Warehouse action')
-                            with gr.Row():
-                                act = gr.Dropdown(ACTIONS,value='Receiving',label='Action',scale=4)
-                                aset = gr.Button('SET',variant='primary',scale=1,min_width=85)
-                                areset = gr.Button('RESET',interactive=False,scale=1,min_width=85)
-                            gr.Markdown('### 3. Scan or enter item')
-                            item = gr.Textbox(label='Item code / barcode',placeholder='Scan barcode or type item code',max_length=80)
-                            with gr.Row():
-                                minus = gr.Button('−',scale=1,min_width=55)
-                                qty = gr.Number(value=1,label='Quantity',scale=4,precision=None,minimum=0,maximum=MAX_QTY)
-                                plus = gr.Button('+',scale=1,min_width=55)
-                            add = gr.Button('ADD QTY',variant='primary',interactive=False,elem_id='addqty')
-                            status = gr.Textbox(label='Operation status',interactive=False,value='Set location and action to begin.')
-                    with gr.Column(scale=2):
-                        workflow1 = gr.Markdown(elem_id='workflow')
-                        gr.Markdown('**Counting:** records physical stock and variance only. A shortage or excess never changes the available stock automatically.')
-                gr.Markdown('### Recent saved transactions')
-                recent = gr.Dataframe(headers=tx_headers,interactive=False,max_height=270)
-            with gr.Tab('Current Inventory'):
-                with gr.Row():
-                    iloc = gr.Textbox(label='Location (optional)'); iitem = gr.Textbox(label='Item code (optional)')
-                    irefresh = gr.Button('Refresh / filter',variant='primary')
-                itable = gr.Dataframe(headers=inv_headers,interactive=False,show_search='search',max_height=500)
-                istatus = gr.Markdown()
-            with gr.Tab('Transaction History'):
-                with gr.Row():
-                    hdate = gr.Textbox(label='Date (YYYY-MM-DD; blank = all)'); hloc = gr.Textbox(label='Location'); hitem = gr.Textbox(label='Item code'); haction = gr.Dropdown(['All',*ACTIONS],value='All',label='Action')
-                hrefresh = gr.Button('Refresh / filter',variant='primary')
-                htable = gr.Dataframe(headers=tx_headers,interactive=False,show_search='search')
-                hstatus = gr.Markdown('Latest 500 matching transactions; narrow filters for older records.')
-            with gr.Tab('Daily Stock Reports'):
-                with gr.Row():
-                    rdate = gr.Textbox(value=today,label='Report date (YYYY-MM-DD)'); rloc = gr.Textbox(label='Location'); ritem = gr.Textbox(label='Item code'); raction = gr.Dropdown(['All',*ACTIONS],value='All',label='Action')
-                rrefresh = gr.Button('Generate report',variant='primary')
-                rstatus = gr.Markdown()
-                rtable = gr.Dataframe(headers=REPORT_COLUMNS,interactive=False,show_search='search')
-                gr.Markdown('Physical count and discrepancy use the latest count on the selected date, compared with book stock at that count. Blank means no count. Action filter selects matching products while retaining their complete daily totals.')
-                chart = gr.Plot(label='Daily movement (units)')
-                report_button = gr.Button('Prepare internal CSV report')
-                report_file = gr.File(label='Download internal report',interactive=False)
-            with gr.Tab('ERP Export'):
-                gr.Markdown('### Authorized CSV exchange\nCSV generation does not transmit or synchronize data with SAP, Oracle or Dynamics. Only pending transactions can form a new batch.')
-                with gr.Row():
-                    pending_refresh = gr.Button('Refresh pending transactions')
-                    select_all = gr.Button('Select all listed')
-                selection = gr.Dropdown(choices=[],multiselect=True,label='Select pending transactions (latest 500)',max_choices=500)
-                preview = gr.Button('Preview selected transactions',variant='primary')
-                preview_table = gr.Dataframe(headers=EXPORT_COLUMNS,interactive=False,max_height=320)
-                export_prompt = gr.Markdown('Preview transactions before requesting supervisor authorization.')
-                request_export = gr.Button('Export to ERP',variant='primary',interactive=False)
-                with gr.Group(visible=False) as auth_panel:
-                    password = gr.Textbox(label='Supervisor authorization password / PIN',type='password',max_length=256)
-                    confirm = gr.Button('Authorize and generate CSV',variant='primary')
-                    cancel = gr.Button('Cancel')
-                link = gr.HTML()
-                gr.Markdown('### Export history\nA generated batch is Exported, not Synchronized. If a one-time download link expires, authorize a re-download of the existing batch below.')
-                batch_table = gr.Dataframe(headers=batch_headers,interactive=False)
-                with gr.Row():
-                    batch_select = gr.Dropdown(choices=[],label='Existing batch ID')
-                    recovery_pin = gr.Textbox(label='Supervisor password for re-download',type='password',max_length=256)
-                    recovery = gr.Button('Authorize re-download')
-                recovery_link = gr.HTML()
-                audit_table = gr.Dataframe(headers=audit_headers,label='Authorization and export audit (latest 500)',interactive=False)
-            with gr.Tab('Workflow'):
-                workflow2 = gr.Markdown()
-                wfrefresh = gr.Button('Refresh workflow')
-                gr.Markdown('**Receiving** → Validate → Add to stock → Save transaction\n\n**Counting** → Compare with known stock → Record variance (no stock changes)\n\n**Dispatch** → Check available stock → Deduct → Save transaction\n\n**ERP** → Select pending transactions → Preview → Supervisor authorization → CSV generated → Manual ERP import / future API confirmation')
-            with gr.Tab('AI Warehouse Assistant'):
-                gr.Markdown('Ask about actual stock, receipts, dispatches, variances or unexported transactions. The assistant is read-only and cannot approve exports. Queries and relevant database records are sent to Groq when enabled; do not enter confidential information or credentials.')
-                question = gr.Textbox(label='Your warehouse question',placeholder='What products were received today?',lines=3,max_length=1500)
-                ask = gr.Button('Ask AI assistant',variant='primary')
-                answer = gr.Markdown()
-                examples = gr.Examples(['What products were received today?','How many units were dispatched today?','What is the stock of A101?','Which items have discrepancies today?','Which transactions have not been exported?'],question)
+    st.markdown('''<style>
+        .block-container {max-width:1300px;padding-top:2.1rem;padding-bottom:3rem;}
+        div[data-testid="stMetric"] {border:1px solid #8194a43d;border-radius:13px;padding:14px;}
+        .wms-banner {background:#12354b;color:white;padding:24px 30px;border-radius:16px;margin-bottom:20px;}
+        .wms-banner h1 {font-size:1.85rem;color:white;margin:0;padding:0;}
+        .wms-banner p {color:#cce1ea;margin:6px 0 0;}
+    </style><div class="wms-banner"><h1>Warehouse Management System</h1><p>Inventory operations · Saudi Arabia (UTC+3)</p></div>''',unsafe_allow_html=True)
+    ss = st.session_state
+    if 'warehouse_state' not in ss:
+        ss.warehouse_state = new_session()
+    defaults = {'location_field':'','action_field':'Receiving','item_field':'','qty_field':1,
+                'operation_notice':None,'erp_notice':None,'preview_ids':[], 'erp_selected':[],
+                'erp_pin':'','recovery_pin':'','authorized_download':None,'ai_result':''}
+    for key,value in defaults.items():
+        if key not in ss: ss[key]=value
 
-        def lock_event(s,value,field,reset):
-            try: s=change_lock(s,field,value,reset); msg=f'{field.title()} '+('unlocked.' if reset else 'locked.')
-            except ValueError as e: msg=str(e)
-            lk,ak=bool(s['location']),bool(s['action'])
-            f=work(s)
-            return s,gr.update(value=s['location'] if lk else (value if field=='location' else gr.skip()),interactive=not lk),gr.update(interactive=not lk),gr.update(interactive=lk),gr.update(value=s['action'] if ak else (value if field=='action' else gr.skip()),interactive=not ak),gr.update(interactive=not ak),gr.update(interactive=ak),gr.update(interactive=lk and ak),msg,f,f
-        lock_out=[state,loc,lset,lreset,act,aset,areset,add,status,workflow1,workflow2]
-        for button,field,widget,reset in [(lset,'location',loc,False),(lreset,'location',loc,True),(aset,'action',act,False),(areset,'action',act,True)]:
-            def handler(s,v,field=field,reset=reset):
-                result=lock_event(s,v,field,reset)
-                # Skip values explicitly when the other field is unlocked.
-                result=list(result)
-                if field=='location' and not result[0]['action']: result[4]=gr.update(interactive=True)
-                if field=='action' and not result[0]['location']: result[1]=gr.update(interactive=True)
-                return result
-            button.click(handler,[state,widget],lock_out,api_name=False,concurrency_id='warehouse-write')
-        def step(v,delta):
-            try: return max(0,min(MAX_QTY,quantity(v,'Counting')+delta))
-            except ValueError: return 1 if delta>0 else 0
-        plus.click(lambda v:step(v,1),qty,qty,api_name=False); minus.click(lambda v:step(v,-1),qty,qty,api_name=False)
-        def submit(s,code,n):
-            try:
-                s,msg=submit_entry(s,code,n)
-                f=work(s); return s,'',1,msg,f,f,frame(history(limit=15),tx_headers)
-            except (ValueError,sqlite3.Error) as e:
-                message=str(e) if isinstance(e,ValueError) else 'Database temporarily unavailable. No unconfirmed stock movement was applied; refresh history before retrying.'
-                return s,gr.skip(),gr.skip(),message,gr.skip(),gr.skip(),gr.skip()
-        def refresh_inventory(l,i):
-            try:
-                rows=inventory(l,i); return frame(rows,inv_headers),f'**{len(rows):,}** location-item records · **{sum(r[2] for r in rows):,}** total units'
-            except ValueError as e: return frame([],inv_headers),str(e)
-        def refresh_history(d,l,i,a):
-            try: return frame(history(d,l,i,a),tx_headers),'Latest 500 matching transactions; narrow filters for older records.'
-            except ValueError as e: return frame([],tx_headers),str(e)
-        def refresh_report(d,l,i,a):
-            try:
-                rows=daily(d,l,i,a); received=sum(r[4] for r in rows); dispatched=sum(r[5] for r in rows)
-                fig=Figure(figsize=(6,2.6),layout='tight'); ax=fig.subplots(); ax.bar(['Received','Dispatched'],[received,dispatched],color=['#0f9b8e','#e78c46']); ax.set_ylabel('Units'); ax.yaxis.set_major_locator(MaxNLocator(integer=True)); ax.spines[['top','right']].set_visible(False)
-                msg=f'**Received:** {received:,} units　 |　 **Dispatched:** {dispatched:,} units　 |　 **Closing stock:** {sum(r[8] for r in rows):,} units　 |　 **Items with movement / prior history:** {len(rows):,}'
-                return frame(rows,REPORT_COLUMNS),msg,fig,None
-            except ValueError as e: return frame([],REPORT_COLUMNS),str(e),None,None
-        def internal_csv(d,l,i,a):
-            try:
-                data=csv_bytes(REPORT_COLUMNS,daily(d,l,i,a)); folder=Path(tempfile.mkdtemp(prefix='wms-report-')); path=folder/f'daily-stock-{date.fromisoformat(d).isoformat()}.csv'; path.write_bytes(data); return str(path)
-            except ValueError as e: raise gr.Error(str(e)) from None
-        def choices():
-            return [(f'{r[3]} | {r[2]} | {r[4]} × {r[5]} | {r[0][:8]}',r[0]) for r in history(pending=True,limit=MAX_EXPORT)]
-        def refresh_erp():
-            b,e=export_history()
-            return gr.update(choices=choices(),value=[]),[],frame([],EXPORT_COLUMNS),gr.update(interactive=False),gr.update(visible=False),'Preview transactions before requesting supervisor authorization.',frame(b,batch_headers),frame(e,audit_headers),gr.update(choices=[(f'{r[0][:8]} | {r[1]} | {r[2]} rows',r[0]) for r in b],value=None)
-        erp_outputs=[selection,approved_preview,preview_table,request_export,auth_panel,export_prompt,batch_table,audit_table,batch_select]
-        def clear_preview(): return [],frame([],EXPORT_COLUMNS),gr.update(interactive=False),gr.update(visible=False),'Preview the new selection before exporting.',''
-        selection.input(clear_preview,None,[approved_preview,preview_table,request_export,auth_panel,export_prompt,password],api_name=False)
-        select_all.click(lambda:gr.update(value=[v for _,v in choices()]),None,selection,api_name=False).then(clear_preview,None,[approved_preview,preview_table,request_export,auth_panel,export_prompt,password],api_name=False)
-        def make_preview(ids):
-            try:
-                rows=preview_export(ids); return list(ids),frame(rows,EXPORT_COLUMNS),gr.update(interactive=True),gr.update(visible=False),f'**{len(rows)} transactions** ready. Press Export to ERP to request authorization.',''
-            except ValueError as e: return [],frame([],EXPORT_COLUMNS),gr.update(interactive=False),gr.update(visible=False),str(e),''
-        preview.click(make_preview,selection,[approved_preview,preview_table,request_export,auth_panel,export_prompt,password],api_name=False)
-        request_export.click(lambda ids:(gr.update(visible=bool(ids)),''),approved_preview,[auth_panel,password],api_name=False)
-        cancel.click(lambda:(gr.update(visible=False),''),None,[auth_panel,password],api_name=False)
-        def html_link(batch,token):
-            return f'<p><strong>CSV authorized and generated.</strong> Not synchronized with ERP.</p><p><a href="/erp-download/{token}" target="_blank" rel="noreferrer">Download ERP CSV — batch {batch[:8]}</a> (one-time link, expires in 10 minutes)</p>'
-        def authorize(s,ids,pin):
-            import html
-            try:
-                batch,token=authorize_export(ids,pin,s['session']); return html_link(batch,token),'',*refresh_erp()
-            except ValueError as e:
-                b,events=export_history(); return f'<p role="alert">{html.escape(str(e))}</p>','',*[gr.skip() for _ in erp_outputs[:7]],frame(events,audit_headers),gr.skip()
-        confirm.click(authorize,[state,approved_preview,password],[link,password,*erp_outputs],api_name=False,concurrency_id='erp-write').then(lambda s: (work(s),work(s)),state,[workflow1,workflow2],api_name=False)
-        def redownload(s,batch,pin):
-            import html
-            try:
-                if not batch: raise ValueError('Select an existing batch.')
-                b,t=authorize_export([],pin,s['session'],existing_batch=batch); msg=html_link(b,t)
-            except ValueError as e: msg=f'<p role="alert">{html.escape(str(e))}</p>'
-            return msg,'',frame(export_history()[1],audit_headers)
-        recovery.click(redownload,[state,batch_select,recovery_pin],[recovery_link,recovery_pin,audit_table],api_name=False,concurrency_id='erp-write')
-        pending_refresh.click(refresh_erp,None,erp_outputs,api_name=False)
-        irefresh.click(refresh_inventory,[iloc,iitem],[itable,istatus],api_name=False)
-        hrefresh.click(refresh_history,[hdate,hloc,hitem,haction],[htable,hstatus],api_name=False)
-        rrefresh.click(refresh_report,[rdate,rloc,ritem,raction],[rtable,rstatus,chart,report_file],api_name=False)
-        report_button.click(internal_csv,[rdate,rloc,ritem,raction],report_file,api_name=False)
-        wfrefresh.click(lambda s:(work(s),work(s)),state,[workflow1,workflow2],api_name=False)
-        ask.click(ai_answer,question,answer,api_name=False,concurrency_limit=2)
-        # Refresh each live view after every successful or rejected submission; no data is mutated by refreshes.
-        event=add.click(submit,[state,item,qty],[state,item,qty,status,workflow1,workflow2,recent],api_name=False,concurrency_id='warehouse-write',trigger_mode='once')
-        event.then(refresh_inventory,[iloc,iitem],[itable,istatus],api_name=False).then(refresh_history,[hdate,hloc,hitem,haction],[htable,hstatus],api_name=False).then(refresh_report,[rdate,rloc,ritem,raction],[rtable,rstatus,chart,report_file],api_name=False).then(refresh_erp,None,erp_outputs,api_name=False)
-        demo.load(lambda s:(work(s),work(s),frame(history(limit=15),tx_headers)),state,[workflow1,workflow2,recent],api_name=False)
-        demo.load(refresh_inventory,[iloc,iitem],[itable,istatus],api_name=False)
-        demo.load(refresh_history,[hdate,hloc,hitem,haction],[htable,hstatus],api_name=False)
-        demo.load(refresh_report,[rdate,rloc,ritem,raction],[rtable,rstatus,chart,report_file],api_name=False)
-        demo.load(refresh_erp,None,erp_outputs,api_name=False)
-    return demo.queue(default_concurrency_limit=4)
+    def say(key,message,error=False): ss[key]=(error,message)
+    def notice(key):
+        if ss.get(key):
+            error,message=ss[key]
+            (st.error if error else st.success)(message)
+    def tbl(rows,columns):
+        st.dataframe(pd.DataFrame(rows,columns=columns),hide_index=True,use_container_width=True)
+    def lock(field,reset=False):
+        try:
+            ss.warehouse_state=change_lock(ss.warehouse_state,field,ss[field+'_field'],reset)
+            if not reset: ss[field+'_field']=ss.warehouse_state[field]
+            say('operation_notice',field.title()+(' unlocked.' if reset else ' locked.'))
+        except ValueError as exc: say('operation_notice',str(exc),True)
+    def step(delta):
+        try: ss.qty_field=max(0,min(MAX_QTY,quantity(ss.qty_field,'Counting')+delta))
+        except ValueError: ss.qty_field=1
+    def add_entry():
+        try:
+            ss.warehouse_state,msg=submit_entry(ss.warehouse_state,ss.item_field,ss.qty_field)
+            ss.item_field=''; ss.qty_field=1
+            say('operation_notice',msg)
+        except ValueError as exc: say('operation_notice',str(exc),True)
+        except sqlite3.Error: say('operation_notice','Database unavailable. Refresh history before retrying.',True)
+    def workflow():
+        s=ss.warehouse_state
+        st.write('**Location:**',('🔒 '+s['location']) if s['location'] else '🔓 Not set')
+        st.write('**Operation:**',('🔒 '+s['action']) if s['action'] else '🔓 Not set')
+        st.write('**Entries saved in this session:**',s['completed'])
+        st.write('**ERP pending:**',pending_count)
+        if s['location'] and s['action']: st.success('Ready for item entry')
+        else: st.info('SET both location and action to begin.')
+    def reset_preview():
+        ss.preview_ids=[]; ss.erp_pin=''; ss.erp_notice=None; ss.authorized_download=None
+    def select_all():
+        ss.erp_selected=[r[0] for r in history(pending=True,limit=MAX_EXPORT)]
+        reset_preview()
+    def preview():
+        try:
+            rows=preview_export(ss.erp_selected)
+            ss.preview_ids=[r[0] for r in rows]; ss.erp_pin=''; ss.authorized_download=None
+            say('erp_notice',f'{len(rows)} transactions selected. Supervisor authorization is required.')
+        except ValueError as exc:
+            ss.preview_ids=[]; say('erp_notice',str(exc),True)
+    def authorize(recovery=False):
+        # Never expose CSV generation before backend authorization. PIN cleared on every attempt.
+        pin_key='recovery_pin' if recovery else 'erp_pin'
+        pin=ss.get(pin_key,''); ss[pin_key]=''; ss.authorized_download=None
+        try:
+            batch_id=ss.get('batch_choice') if recovery else None
+            if recovery and not batch_id: raise ValueError('Select an existing export batch.')
+            ids=[] if recovery else ss.preview_ids
+            if not recovery and list(ss.erp_selected)!=list(ids):
+                # Preview rows are ordered chronologically; selection UI may use a different order.
+                if set(ss.erp_selected)!=set(ids): raise ValueError('Preview the current selection again.')
+            batch,token=authorize_export(ids,pin,ss.warehouse_state['session'],existing_batch=batch_id)
+            record=redeem(token)
+            if not record: raise ValueError('Download preparation expired. Authorize a re-download of the batch.')
+            ss.authorized_download={'batch':batch,'payload':record[1],'expires':time.time()+600}
+            if not recovery: ss.preview_ids=[]; ss.erp_selected=[]
+            say('erp_notice','Authorized CSV generated. Download below. No ERP synchronization has occurred.')
+        except ValueError as exc: say('erp_notice',str(exc),True)
+        except sqlite3.Error: say('erp_notice','Database unavailable. Check export history before retrying.',True)
 
-
-def create_app():
-    from fastapi import FastAPI, HTTPException
-    from fastapi.responses import Response
-    import gradio as gr
-    init_db()
-    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
-    @app.get('/erp-download/{token}',include_in_schema=False)
-    def download(token:str):
-        record=redeem(token)
-        if record is None: raise HTTPException(404,'Invalid, expired or already used download link. Ask a supervisor to re-authorize the batch.')
-        batch,payload=record
-        return Response(payload,media_type='text/csv; charset=utf-8',headers={'Content-Disposition':f'attachment; filename="erp-{batch}.csv"','Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'})
-    return gr.mount_gradio_app(app,make_ui(),path='/',show_api=False,show_error=False,blocked_paths=[str(DB),str(DB)+'-journal',str(DB)+'-wal',str(DB)+'-shm'],enable_monitoring=False,ssr_mode=False)
-
+    with connection() as c:
+        units,sku_count=c.execute('SELECT COALESCE(SUM(qty),0),COUNT(*) FROM inventory').fetchone()
+        pending_count=c.execute('SELECT COUNT(*) FROM transactions WHERE status=?',(PENDING,)).fetchone()[0]
+        day_units=c.execute("SELECT COALESCE(SUM(CASE WHEN action='Receiving' THEN qty ELSE 0 END),0),COALESCE(SUM(CASE WHEN action='Dispatch' THEN qty ELSE 0 END),0) FROM transactions WHERE day=?",(today(),)).fetchone()
+    metrics=st.columns(4)
+    for col,label,value in zip(metrics,['Available units','Location-item records','Received today','Dispatched today'],[units,sku_count,*day_units]):
+        col.metric(label,f'{value:,}')
+    st.caption(f'Report date: {today()} · Saudi Arabia time · {pending_count:,} ERP transactions pending')
+    tx_cols=['Transaction ID','Saudi time','Location','Action','Item code','Quantity','Expected at count','Variance','ERP status']
+    ops,inv_tab,hist_tab,reports,erp,flow,ai=st.tabs(['Warehouse Operations','Current Inventory','Transaction History','Daily Stock Reports','ERP Export','Workflow','AI Assistant'])
+    with ops:
+        left,right=st.columns([3,2])
+        with left:
+            with st.container(border=True):
+                st.subheader('Location')
+                a,b,c=st.columns([4,1,1],vertical_alignment='bottom')
+                a.text_input('Warehouse location',key='location_field',max_chars=80,disabled=bool(ss.warehouse_state['location']),placeholder='RIYADH-A01')
+                b.button('SET',key='set_loc',type='primary',disabled=bool(ss.warehouse_state['location']),on_click=lock,args=('location',),use_container_width=True)
+                c.button('RESET',key='reset_loc',disabled=not bool(ss.warehouse_state['location']),on_click=lock,args=('location',True),use_container_width=True)
+                st.subheader('Action')
+                a,b,c=st.columns([4,1,1],vertical_alignment='bottom')
+                a.selectbox('Warehouse action',ACTIONS,key='action_field',disabled=bool(ss.warehouse_state['action']))
+                b.button('SET',key='set_action',type='primary',disabled=bool(ss.warehouse_state['action']),on_click=lock,args=('action',),use_container_width=True)
+                c.button('RESET',key='reset_action',disabled=not bool(ss.warehouse_state['action']),on_click=lock,args=('action',True),use_container_width=True)
+                st.subheader('Item entry')
+                st.text_input('Item code / barcode',key='item_field',max_chars=80,placeholder='A101 or scan barcode')
+                a,b,c=st.columns([1,4,1],vertical_alignment='bottom')
+                a.button('−',key='minus',on_click=step,args=(-1,),use_container_width=True)
+                b.number_input('Quantity',min_value=0,max_value=MAX_QTY,step=1,key='qty_field')
+                c.button('+',key='plus',on_click=step,args=(1,),use_container_width=True)
+                st.button('ADD QTY',type='primary',key='add_qty',disabled=not bool(ss.warehouse_state['location'] and ss.warehouse_state['action']),on_click=add_entry,use_container_width=True)
+                notice('operation_notice')
+        with right:
+            with st.container(border=True):
+                st.subheader('Current workflow')
+                workflow()
+                st.caption('Counting records the physical quantity and variance without changing inventory balances.')
+        st.subheader('Recent transactions')
+        tbl(history(limit=15),tx_cols)
+    with inv_tab:
+        st.subheader('Current inventory')
+        a,b=st.columns(2); l=a.text_input('Location filter',key='inv_loc'); i=b.text_input('Item code filter',key='inv_item')
+        try:
+            rows=inventory(l,i); st.caption(f'{len(rows)} records · {sum(r[2] for r in rows):,} units'); tbl(rows,['Location','Item code','Available stock'])
+        except ValueError as exc: st.error(str(exc))
+    with hist_tab:
+        st.subheader('Transaction history')
+        a,b,c,d=st.columns(4)
+        hday=a.date_input('Date (optional)',value=None,key='hist_day'); hl=b.text_input('Location',key='hist_loc'); hi=c.text_input('Item code',key='hist_item'); ha=d.selectbox('Action',['All',*ACTIONS],key='hist_action')
+        try: tbl(history(hday.isoformat() if hday else '',hl,hi,ha),tx_cols)
+        except ValueError as exc: st.error(str(exc))
+        st.caption('Latest 500 matching transactions. Use filters to find earlier records.')
+    with reports:
+        st.subheader('Daily stock report')
+        a,b,c,d=st.columns(4)
+        rd=a.date_input('Report date',value=now().date(),key='report_date'); rl=b.text_input('Location',key='report_loc'); ri=c.text_input('Item code',key='report_item'); ra=d.selectbox('Action',['All',*ACTIONS],key='report_action')
+        try:
+            rows=daily(rd.isoformat(),rl,ri,ra)
+            rec=sum(r[4] for r in rows); dis=sum(r[5] for r in rows); close=sum(r[8] for r in rows)
+            a,b,c=st.columns(3); a.metric('Received',f'{rec:,}'); b.metric('Dispatched',f'{dis:,}'); c.metric('Closing stock',f'{close:,}')
+            tbl(rows,REPORT_COLUMNS)
+            st.caption('Latest physical count is compared with book stock at the moment of counting. Blank means no count; closing stock is opening + receipts − dispatches.')
+            st.bar_chart(pd.DataFrame({'Movement':['Received','Dispatched'],'Units':[rec,dis]}).set_index('Movement'))
+            st.download_button('Download internal daily report',csv_bytes(REPORT_COLUMNS,rows),f'daily-stock-{rd.isoformat()}.csv','text/csv',key='internal_csv',on_click='ignore')
+        except ValueError as exc: st.error(str(exc))
+    with erp:
+        st.subheader('ERP export')
+        st.info('Select pending transactions, preview, then authorize. CSV creation does not transmit data to an ERP.')
+        pending=history(pending=True,limit=MAX_EXPORT)
+        label={r[0]:f'{r[3]} | {r[2]} | {r[4]} × {r[5]} | {r[0][:8]}' for r in pending}
+        # Remove selections already exported by this or another session before rendering the widget.
+        remaining=[i for i in ss.erp_selected if i in label]
+        if remaining!=ss.erp_selected:
+            ss.erp_selected=remaining; ss.preview_ids=[]
+        st.multiselect('Pending transactions (latest 500)',list(label),format_func=lambda i:label.get(i,i),key='erp_selected',on_change=reset_preview)
+        a,b=st.columns(2)
+        a.button('Select all listed',on_click=select_all,key='erp_all',use_container_width=True)
+        b.button('Preview / Export to ERP',on_click=preview,key='erp_preview',type='primary',disabled=not bool(ss.erp_selected),use_container_width=True)
+        if ss.preview_ids:
+            try:
+                tbl(preview_export(ss.preview_ids),EXPORT_COLUMNS)
+                st.text_input('Supervisor authorization password',type='password',key='erp_pin',max_chars=256)
+                st.button('Authorize and generate CSV',type='primary',key='authorize',on_click=authorize)
+            except ValueError as exc: st.warning(str(exc))
+        notice('erp_notice')
+        download=ss.authorized_download
+        if download and download['expires']>time.time():
+            st.download_button('Download authorized ERP CSV',download['payload'],f"erp-{download['batch']}.csv",'text/csv',key='erp_csv',on_click='ignore',type='primary')
+            st.caption('Authorized for this session for up to 10 minutes. Re-download requires fresh supervisor authorization after expiry.')
+        elif download:
+            ss.authorized_download=None; st.warning('Download authorization expired. Authorize the existing batch again.')
+        st.divider(); st.subheader('Export history')
+        batches,events=export_history()
+        tbl(batches,['Batch ID','Created (Saudi time)','Transactions','Status'])
+        if batches:
+            options={r[0]:f'{r[0][:8]} | {r[1]} | {r[2]} rows' for r in batches}
+            st.selectbox('Re-download an existing batch',list(options),index=None,format_func=lambda i:options.get(i,i),key='batch_choice')
+            st.text_input('Supervisor password for re-download',type='password',key='recovery_pin',max_chars=256)
+            st.button('Authorize re-download',on_click=authorize,args=(True,),key='recovery')
+        st.subheader('Authorization and export audit')
+        tbl(events,['Saudi time','Event','Details'])
+    with flow:
+        st.subheader('Warehouse workflow')
+        workflow()
+        st.markdown('''1. SET warehouse location and action independently.
+2. Enter item code and quantity, then ADD QTY.
+3. Receiving adds stock; dispatch subtracts stock after availability check; counting only records a variance.
+4. Entries immediately appear in transaction history and daily reports.
+5. Select pending ERP transactions, preview, obtain supervisor authorization and download the CSV.
+6. Import into an ERP separately. CSV generation alone does not mean synchronization.''')
+        st.warning('Use real warehouse data only in a trusted, access-controlled environment. This application intentionally has no worker login. SQLite on Community Cloud may be reset during redeployment.')
+    with ai:
+        st.subheader('AI Warehouse Assistant')
+        st.write('Ask questions about inventory, movement, discrepancies and pending ERP transactions. The assistant can only read information.')
+        if not os.getenv('GROQ_API_KEY'): st.info('Groq API key is not configured. All other warehouse features remain available.')
+        st.caption('Relevant data is sent to Groq when you ask a question; do not include passwords or confidential information.')
+        with st.form('warehouse_ai'):
+            question=st.text_area('Your question',placeholder='What products were received today?',max_chars=1500)
+            submitted=st.form_submit_button('Ask AI assistant',type='primary')
+        if submitted:
+            with st.spinner('Reading warehouse records…'):
+                ss.ai_result=ai_answer(question)
+        if ss.ai_result: st.markdown(ss.ai_result)
 
 def self_test():
     global DB
@@ -586,8 +594,7 @@ def self_test():
         if old_key is not None: os.environ['GROQ_API_KEY']=old_key
 
 
+
 if __name__=='__main__':
     if '--self-test' in sys.argv: self_test()
-    else:
-        import uvicorn
-        uvicorn.run(create_app(),host=os.getenv('HOST','0.0.0.0'),port=int(os.getenv('PORT','7860')),access_log=False)
+    else: run_streamlit()

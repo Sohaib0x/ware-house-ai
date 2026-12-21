@@ -12,6 +12,7 @@ import hashlib
 import secrets
 import tempfile
 import sqlite3
+from html import escape
 from contextlib import contextmanager
 from datetime import datetime, date, timedelta
 from pathlib import Path
@@ -102,6 +103,12 @@ def init_db():
             session TEXT NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS audit_epoch ON audit(epoch,event);
         CREATE TABLE IF NOT EXISTS wms_migrations(name TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS dispatch_orders(
+            id TEXT PRIMARY KEY, created_ts TEXT NOT NULL, location TEXT NOT NULL,
+            item TEXT NOT NULL, qty INTEGER NOT NULL CHECK(qty>0),
+            status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Completed','Cancelled')),
+            completed_tx TEXT UNIQUE REFERENCES transactions(id), closed_ts TEXT);
+        CREATE INDEX IF NOT EXISTS order_status ON dispatch_orders(status,created_ts);
         ''')
         # The old app stored offset-aware ISO timestamps with a local reporting day.
         # Rebucket legacy entries into Pakistan dates once, without changing their
@@ -137,7 +144,7 @@ def quantity(value, action):
     return n
 
 
-def save_tx(location, action, item, qty, txid, session):
+def save_tx(location, action, item, qty, txid, session, order_id=None):
     location, item = clean(location, 'Location'), clean(item, 'Item code')
     if action not in ACTIONS:
         raise ValueError('Set a valid warehouse action first.')
@@ -149,6 +156,12 @@ def save_tx(location, action, item, qty, txid, session):
             if tuple(old) == (session,location,action,item,qty):
                 return f'Already saved • {txid[:8]} (no duplicate created).'
             raise ValueError('Transaction reference already used. Retry with a new entry.')
+        if order_id is not None:
+            order = c.execute('SELECT location,item,qty,status FROM dispatch_orders WHERE id=?',(order_id,)).fetchone()
+            if not order or order['status']!='Pending':
+                raise ValueError('This order is no longer pending. Refresh the order list.')
+            if action!='Dispatch' or tuple(order)[:3]!=(location,item,qty):
+                raise ValueError('Dispatch details do not match the pending order.')
         row = c.execute('SELECT qty FROM inventory WHERE location=? AND item=?', (location,item)).fetchone()
         balance = row[0] if row else 0
         difference = qty - balance if action == 'Counting' else None
@@ -158,6 +171,8 @@ def save_tx(location, action, item, qty, txid, session):
         c.execute('INSERT INTO inventory VALUES(?,?,?) ON CONFLICT(location,item) DO UPDATE SET qty=excluded.qty', (location,item,closing))
         c.execute('INSERT INTO transactions(id,ts,day,location,action,item,qty,expected,discrepancy,session) VALUES(?,?,?,?,?,?,?,?,?,?)',
                   (txid,stamp.isoformat(timespec='microseconds'),stamp.date().isoformat(),location,action,item,qty,balance if action=='Counting' else None,difference,session))
+        if order_id is not None:
+            c.execute("UPDATE dispatch_orders SET status='Completed',completed_tx=?,closed_ts=? WHERE id=?",(txid,stamp.isoformat(),order_id))
     return f'Saved • {txid[:8]} | Physical count recorded: {qty:,}' if action == 'Counting' else f'Saved • {txid[:8]} | Available stock: {closing:,}'
 
 
@@ -366,13 +381,81 @@ def submit_entry(state,item,qty):
 
 
 
+def low_stock_default():
+    try: return max(0,min(MAX_QTY,int(os.getenv('WMS_LOW_STOCK_THRESHOLD','10'))))
+    except (ValueError,TypeError): return 10
+
+
+def dashboard_data(threshold=10, days=14):
+    """Single SQLite snapshot: actual balances, movement totals and date-bucketed activity."""
+    end=now().date(); start=end-timedelta(days=days-1)
+    with connection() as c:
+        stock=c.execute('SELECT COALESCE(SUM(qty),0), COUNT(*), COALESCE(SUM(CASE WHEN qty<=? THEN 1 ELSE 0 END),0) FROM inventory',(threshold,)).fetchone()
+        movement=c.execute("SELECT COALESCE(SUM(CASE WHEN action='Receiving' THEN qty ELSE 0 END),0), COALESCE(SUM(CASE WHEN action='Dispatch' THEN qty ELSE 0 END),0), COALESCE(SUM(CASE WHEN status=? THEN 1 ELSE 0 END),0) FROM transactions",(PENDING,)).fetchone()
+        trend={ (r[0],r[1]):r[2] for r in c.execute("SELECT day,action,SUM(qty) FROM transactions WHERE day BETWEEN ? AND ? AND action IN ('Receiving','Dispatch') GROUP BY day,action",(start.isoformat(),end.isoformat())) }
+        locations=[list(r) for r in c.execute('SELECT location,SUM(qty) FROM inventory GROUP BY location HAVING SUM(qty)>0 ORDER BY SUM(qty) DESC,location')]
+        activities={r[0]:(r[1],r[2]) for r in c.execute('SELECT action,COUNT(*),SUM(qty) FROM transactions WHERE day=? GROUP BY action',(end.isoformat(),))}
+        pending_orders=c.execute("SELECT COUNT(*) FROM dispatch_orders WHERE status='Pending'").fetchone()[0]
+        recent=[list(r) for r in c.execute('SELECT id,ts,location,action,item,qty,expected,discrepancy,status FROM transactions ORDER BY julianday(ts) DESC,rowid DESC LIMIT 15')]
+    chart=[[str(start+timedelta(days=i)),action,trend.get((str(start+timedelta(days=i)),action),0)] for i in range(days) for action in ('Receiving','Dispatch')]
+    return {'units':stock[0],'records':stock[1],'low':stock[2],'received':movement[0], 'dispatched':movement[1], 'pending':movement[2], 'chart':chart,'locations':locations,'activity':[[a,*activities.get(a,(0,0))] for a in ACTIONS],'pending_orders':pending_orders,'recent':recent}
+
+
+def create_order(location,item,qty,order_id):
+    location,item=clean(location,'Location'),clean(item,'Item code'); qty=quantity(qty,'Dispatch')
+    with connection(True) as c:
+        row=c.execute('SELECT location,item,qty FROM dispatch_orders WHERE id=?',(order_id,)).fetchone()
+        if row:
+            if tuple(row)==(location,item,qty): return order_id
+            raise ValueError('Order reference already used.')
+        c.execute('INSERT INTO dispatch_orders(id,created_ts,location,item,qty) VALUES(?,?,?,?,?)',(order_id,now().isoformat(),location,item,qty))
+    return order_id
+
+
+def complete_order(order_id,session):
+    with connection() as c:
+        row=c.execute("SELECT location,item,qty,status FROM dispatch_orders WHERE id=?",(order_id,)).fetchone()
+    if not row or row['status']!='Pending': raise ValueError('This order is no longer pending.')
+    return save_tx(row['location'],'Dispatch',row['item'],row['qty'],uid(),session,order_id=order_id)
+
+
+def cancel_order(order_id):
+    with connection(True) as c:
+        cur=c.execute("UPDATE dispatch_orders SET status='Cancelled',closed_ts=? WHERE id=? AND status='Pending'",(now().isoformat(),order_id))
+        if cur.rowcount!=1: raise ValueError('This order is no longer pending.')
+
+
+def order_records(status='All'):
+    # Direct dispatches from the old and new app are completed historical orders,
+    # without altering any original transaction or creating duplicates on migration.
+    with connection() as c:
+        rows=c.execute("""SELECT o.id,o.created_ts,o.location,o.item,o.qty,o.status,o.closed_ts,COALESCE(t.status,'—') FROM dispatch_orders o LEFT JOIN transactions t ON t.id=o.completed_tx
+            UNION ALL SELECT 'DIRECT-'||t.id,t.ts,t.location,t.item,t.qty,'Completed',t.ts,t.status FROM transactions t WHERE t.action='Dispatch' AND NOT EXISTS(SELECT 1 FROM dispatch_orders o WHERE o.completed_tx=t.id)
+            ORDER BY 2 DESC""").fetchall()
+    ordered=sorted((list(r) for r in rows if status=='All' or r[5]==status),key=lambda r:datetime.fromisoformat(r[1]),reverse=True)
+    return ordered
+
+
+def recent_table_html(rows):
+    headers=['Pakistan Time','Location','Action','Item Code','Quantity','ERP Status']
+    palette={'Receiving':'green','Counting':'blue','Dispatch':'orange','Exported':'green','Synchronized':'green','Not Exported':'orange','Pending':'orange','Export Authorized':'blue','Failed':'red'}
+    def pill(value): return f'<span class="wms-pill {palette.get(str(value),"neutral")}">{escape(str(value))}</span>'
+    cells=[]
+    for raw in rows:
+        r=visible_history([raw])[0]
+        cells.append('<tr>'+''.join(f'<td>{value}</td>' for value in [escape(r[1]),escape(r[2]),pill(r[3]),escape(r[4]),f'{r[5]:,}',pill(r[6])])+'</tr>')
+    inner=''.join(cells) if cells else '<tr><td colspan="6" class="wms-empty">No transactions recorded yet.</td></tr>'
+    return '<div class="wms-table-wrap"><table class="wms-table"><thead><tr>'+''.join(f'<th>{escape(h)}</th>' for h in headers)+'</tr></thead><tbody>'+inner+'</tbody></table></div>'
+
+
 def run_streamlit():
     import streamlit as st
     import pandas as pd
+    import altair as alt
     st.set_page_config(page_title='Warehouse WMS',page_icon='📦',layout='wide')
     # Access root-level deployment secrets without requiring a local secrets file.
     # Streamlit also exposes root-level secrets as environment variables.
-    for key in ('GROQ_API_KEY','GROQ_MODEL','ERP_SUPERVISOR_PASSWORD','WMS_DB_PATH'):
+    for key in ('GROQ_API_KEY','GROQ_MODEL','ERP_SUPERVISOR_PASSWORD','WMS_DB_PATH','WMS_LOW_STOCK_THRESHOLD'):
         if not os.getenv(key):
             try:
                 value = st.secrets.get(key)
@@ -388,21 +471,74 @@ def run_streamlit():
         st.stop()
 
     st.markdown('''<style>
-        .block-container {max-width:1300px;padding-top:2.1rem;padding-bottom:3rem;}
-        div[data-testid="stMetric"] {border:1px solid #8194a43d;border-radius:13px;padding:14px;}
-        .wms-banner {background:#12354b;color:white;padding:24px 30px;border-radius:16px;margin-bottom:20px;}
-        .wms-banner h1 {font-size:1.85rem;color:white;margin:0;padding:0;}
-        .wms-banner p {color:#cce1ea;margin:6px 0 0;}
-    </style><div class="wms-banner"><h1>Warehouse Management System</h1><p>Inventory operations · Pakistan Time (PKT · UTC+05:00)</p></div>''',unsafe_allow_html=True)
+        .stApp {background:#f4f7f5; color:#182c25;}
+        [data-testid="stMain"] [data-testid="stMarkdownContainer"] p,
+        [data-testid="stMain"] [data-testid="stWidgetLabel"] p,
+        [data-testid="stMain"] h1,[data-testid="stMain"] h2,[data-testid="stMain"] h3,
+        [data-testid="stMain"] [data-testid="stMetricValue"] {color:#182c25;}
+        [data-testid="stMain"] [data-testid="stCaptionContainer"] p {color:#586e60;}
+        [data-testid="stMain"] [data-baseweb="input"], [data-testid="stMain"] [data-baseweb="textarea"], [data-testid="stMain"] [data-baseweb="select"] > div {background:#fff;color:#182c25;}
+        .block-container {max-width:1500px;padding-top:2.5rem;padding-bottom:3rem;}
+        [data-testid="stSidebar"] {background:#163329; border-right:1px solid #29473b;}
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+        [data-testid="stSidebar"] label, [data-testid="stSidebar"] h1,
+        [data-testid="stSidebar"] h2,[data-testid="stSidebar"] h3 {color:#e8f5ec!important;}
+        [data-testid="stSidebar"] [role="radiogroup"] {gap:.25rem;}
+        [data-testid="stSidebar"] [role="radiogroup"] label {border-radius:8px;padding:8px 9px;}
+        [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {background:#286344;}
+        [data-testid="stSidebar"] [role="radiogroup"] label:hover {background:#254c3b;}
+        [data-testid="stSidebar"] [data-testid="stNumberInput"] input {color:#172d22;}
+        .wms-sidebar-title {font-size:23px;font-weight:800;letter-spacing:-.5px;color:#f1fff6;margin:0 0 3px;}
+        .wms-sidebar-caption {color:#a7cfb7;font-size:13px;margin-bottom:20px;}
+        .wms-title {font-size:clamp(24px,3.2vw,36px);font-weight:780;letter-spacing:-1.1px;color:#17362b;margin:0;line-height:1.15;}
+        .wms-subtitle {font-size:14px;color:#62746b;margin:6px 0 17px;}
+        .wms-cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:14px;margin:12px 0 23px;}
+        .wms-card {background:#fff;border:1px solid #e0e9e3;border-radius:14px;padding:16px;box-shadow:0 3px 12px #18392b0b;min-width:0;}
+        .wms-card-icon {display:grid;place-items:center;width:37px;height:37px;border-radius:9px;font-size:20px;background:#dff2e6;color:#217345;margin-bottom:11px;}
+        .wms-card-label {font-size:13px;color:#54695e;font-weight:600;line-height:1.3;}
+        .wms-card-value {font-size:29px;font-weight:800;color:#17362b;letter-spacing:-.8px;margin:5px 0;overflow-wrap:anywhere;}
+        .wms-card-detail {font-size:12px;color:#687a70;line-height:1.3;}
+        .wms-table-wrap {overflow-x:auto;border:1px solid #e0e9e3;border-radius:12px;background:#fff;box-shadow:0 2px 9px #18392b09;margin-bottom:12px;}
+        .wms-table {width:100%;border:0;border-collapse:collapse;font-size:14px;color:#253c31;min-width:650px;}
+        .wms-table th {text-align:left;color:#4c6558;background:#eef5f0;font-weight:650;white-space:nowrap;padding:13px 14px;border:0;border-bottom:1px solid #dce7df;}
+        .wms-table td {padding:12px 14px;border:0;border-bottom:1px solid #edf2ee;white-space:nowrap;}
+        .wms-table tr:nth-child(even) {background:#f8faf8;}
+        .wms-table td:nth-child(5),.wms-table th:nth-child(5) {text-align:right;}
+        .wms-table .wms-empty {text-align:center;color:#62746b;padding:23px;}
+        .wms-pill {font-weight:650;padding:4px 9px;border-radius:20px;font-size:12px;display:inline-block;}
+        .wms-pill.green {background:#dcefe2;color:#21683b;} .wms-pill.blue {background:#e2edff;color:#265bad;}
+        .wms-pill.orange {background:#fff0d9;color:#a14b10;} .wms-pill.red {background:#fee2e2;color:#b52d2d;}
+        .wms-pill.neutral {background:#e9eeeb;color:#4a5d53;}
+        div[data-testid="stMetric"] {background:#fff;border:1px solid #e0e9e3;border-radius:12px;padding:14px;}
+        [data-testid="stVerticalBlockBorderWrapper"] {background:white;border-radius:12px;}
+        button[kind="primary"] {background:#22834b!important;border-color:#22834b!important;color:#fff!important;}
+        button[kind="primary"]:disabled {opacity:.45;}
+        @media(max-width:720px){.block-container{padding-top:1.2rem;}.wms-cards{grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:9px;}.wms-card{padding:12px;}.wms-card-value{font-size:24px;}}
+    </style>''',unsafe_allow_html=True)
     ss = st.session_state
     if 'warehouse_state' not in ss:
         ss.warehouse_state = new_session()
     defaults = {'location_field':'','action_field':'Receiving','item_field':'','qty_field':1,
                 'operation_notice':None,'erp_notice':None,'preview_ids':[], 'erp_selected':[],
-                'erp_pin':'','recovery_pin':'','authorized_download':None,'ai_result':''}
+                'erp_pin':'','recovery_pin':'','authorized_download':None,'ai_result':'','order_notice':None,'new_order_id':uid(),'low_threshold':low_stock_default()}
     for key,value in defaults.items():
         if key not in ss: ss[key]=value
 
+    # Streamlit normally discards widget values when a page is hidden. Keep
+    # locked operation inputs and ERP selection across sidebar navigation.
+    for key in ('location_field','action_field','item_field','qty_field','erp_selected','low_threshold'):
+        ss[key]=ss[key]
+    def nav_change():
+        ss.erp_pin=''; ss.recovery_pin=''
+    pages=['Dashboard','Warehouse Operations','Inventory','Orders','Reports','ERP Export','Workflow','AI Assistant']
+    icons={'Dashboard':'⌂','Warehouse Operations':'▣','Inventory':'▤','Orders':'⇥','Reports':'▥','ERP Export':'⇧','Workflow':'↗','AI Assistant':'✦'}
+    with st.sidebar:
+        st.markdown('<div class="wms-sidebar-title">▣ Warehouse WMS</div><div class="wms-sidebar-caption">Inventory management</div>',unsafe_allow_html=True)
+        page=st.radio('Navigation',pages,format_func=lambda x:f'{icons[x]}  {x}',key='wms_page',label_visibility='collapsed',on_change=nav_change)
+        st.divider()
+        st.number_input('Low-stock threshold',min_value=0,max_value=MAX_QTY,step=1,key='low_threshold',help='Flag each location-item balance at or below this quantity.')
+        st.caption('Pakistan Time · UTC+05:00')
+    st.markdown(f'<div class="wms-title">{escape(page)}</div><div class="wms-subtitle">{format_day(today())} · Pakistan Time (PKT)</div>',unsafe_allow_html=True)
     def say(key,message,error=False): ss[key]=(error,message)
     def notice(key):
         if ss.get(key):
@@ -463,17 +599,50 @@ def run_streamlit():
         except ValueError as exc: say('erp_notice',str(exc),True)
         except sqlite3.Error: say('erp_notice','Database unavailable. Check export history before retrying.',True)
 
-    with connection() as c:
-        units,sku_count=c.execute('SELECT COALESCE(SUM(qty),0),COUNT(*) FROM inventory').fetchone()
-        pending_count=c.execute('SELECT COUNT(*) FROM transactions WHERE status=?',(PENDING,)).fetchone()[0]
-        day_units=c.execute("SELECT COALESCE(SUM(CASE WHEN action='Receiving' THEN qty ELSE 0 END),0),COALESCE(SUM(CASE WHEN action='Dispatch' THEN qty ELSE 0 END),0) FROM transactions WHERE day=?",(today(),)).fetchone()
-    metrics=st.columns(4)
-    for col,label,value in zip(metrics,['Available units','Location-item records','Received today','Dispatched today'],[units,sku_count,*day_units]):
-        col.metric(label,f'{value:,}')
-    st.caption(f'Report date: {format_day(today())} · Pakistan Time · {pending_count:,} ERP transactions pending')
-    tx_cols=['Transaction ID','Pakistan Time','Location','Action','Item code','Quantity','ERP status']
-    ops,erp,flow,ai=st.tabs(['Warehouse Operations','ERP Export','Workflow','AI Assistant'])
-    with ops:
+    dash=dashboard_data(ss.low_threshold)
+    pending_count=dash['pending']
+    if page=='Dashboard':
+        today_activity={r[0]:(r[1],r[2]) for r in dash['activity']}
+        cards=[('▣','Total available stock',dash['units'],f"{dash['records']:,} location-item balances"),
+               ('↓','Total received items',dash['received'],f"{today_activity['Receiving'][1]:,} units today"),
+               ('↑','Total dispatched items',dash['dispatched'],f"{today_activity['Dispatch'][1]:,} units today"),
+               ('⇧','Pending ERP transactions',dash['pending'],'Awaiting CSV export'),
+               ('!','Low-stock items',dash['low'],f'Location-item balances ≤ {ss.low_threshold:,}')]
+        card_html=''.join(f'<div class="wms-card"><div class="wms-card-icon">{icon}</div><div class="wms-card-label">{escape(label)}</div><div class="wms-card-value">{value:,}</div><div class="wms-card-detail">{escape(detail)}</div></div>' for icon,label,value,detail in cards)
+        st.markdown(f'<div class="wms-cards">{card_html}</div>',unsafe_allow_html=True)
+        trend,distribution=st.columns([3,2])
+        with trend:
+            with st.container(border=True):
+                st.subheader('Inventory movement')
+                st.caption('Received and dispatched units · last 14 days')
+                df=pd.DataFrame(dash['chart'],columns=['Date','Action','Units'])
+                df['Day']=df['Date'].map(lambda x:date.fromisoformat(x).strftime('%d %b'))
+                chart=alt.Chart(df).mark_bar(cornerRadiusTopLeft=4,cornerRadiusTopRight=4).encode(
+                    x=alt.X('Day:O',title=None,sort=list(dict.fromkeys(df['Day'])),axis=alt.Axis(labelAngle=-35)),
+                    xOffset='Action:N',y=alt.Y('Units:Q',title='Units',scale=alt.Scale(domainMin=0)),
+                    color=alt.Color('Action:N',scale=alt.Scale(domain=['Receiving','Dispatch'],range=['#299b60','#e59b43']),legend=alt.Legend(title=None,orient='top')),
+                    tooltip=['Date:O','Action:N','Units:Q']).properties(height=235).configure_view(stroke=None)
+                st.altair_chart(chart,use_container_width=True,theme=None)
+        with distribution:
+            with st.container(border=True):
+                st.subheader('Stock by location')
+                st.caption('Current available units')
+                if dash['locations']:
+                    loc_df=pd.DataFrame(dash['locations'],columns=['Location','Units'])
+                    donut=alt.Chart(loc_df).mark_arc(innerRadius=58,outerRadius=100,cornerRadius=3,stroke='#fff',strokeWidth=2).encode(theta='Units:Q',color=alt.Color('Location:N',legend=alt.Legend(title=None,orient='bottom',columns=2),scale=alt.Scale(scheme='greens')),tooltip=['Location:N','Units:Q']).properties(height=235).configure_view(stroke=None)
+                    st.altair_chart(donut,use_container_width=True,theme=None)
+                else:
+                    st.info('No available stock yet. Record a receiving transaction to populate this chart.')
+        with st.container(border=True):
+            st.subheader('Today’s warehouse activity')
+            activity=st.columns(4)
+            for col,(action,count,units) in zip(activity[:3],dash['activity']):
+                col.metric(action,f'{count:,} entries',help=f'{units:,} units recorded today')
+                col.caption(f'{units:,} units')
+            activity[3].metric('Pending orders',f"{dash['pending_orders']:,}")
+        st.subheader('Recent transactions')
+        st.markdown(recent_table_html(dash['recent']),unsafe_allow_html=True)
+    elif page=='Warehouse Operations':
         left,right=st.columns([3,2])
         with left:
             with st.container(border=True):
@@ -498,8 +667,78 @@ def run_streamlit():
                 workflow()
                 st.caption('Counting records the physical quantity without changing inventory balances.')
         st.subheader('Recent transactions')
-        tbl(visible_history(history(limit=15)),tx_cols)
-    with erp:
+        st.markdown(recent_table_html(dash['recent']),unsafe_allow_html=True)
+    elif page=='Inventory':
+        st.caption('Track available quantities by item code and warehouse location.')
+        a,b,c=st.columns([2,2,1])
+        il=a.text_input('Location filter',key='inv_loc',placeholder='All locations')
+        ii=b.text_input('Item code filter',key='inv_item',placeholder='All items')
+        low_only=c.checkbox('Low stock only',key='inv_low')
+        try:
+            rows=inventory(il,ii)
+            if low_only: rows=[r for r in rows if r[2]<=ss.low_threshold]
+            a,b,c=st.columns(3)
+            a.metric('Location-item records',len(rows)); b.metric('Available units',sum(r[2] for r in rows)); c.metric('Low stock',sum(r[2]<=ss.low_threshold for r in rows))
+            frame=pd.DataFrame([[*r,'Low stock' if r[2]<=ss.low_threshold else 'In stock'] for r in rows],columns=['Location','Item Code','Available Quantity','Stock Status'])
+            st.dataframe(frame,hide_index=True,use_container_width=True)
+            st.subheader('Recent stock movements')
+            st.markdown(recent_table_html(history(location=il,item=ii,limit=30)),unsafe_allow_html=True)
+        except ValueError as exc: st.error(str(exc))
+    elif page=='Orders':
+        st.caption('Queue dispatch orders, then complete them when stock is available. Pending orders do not reserve or deduct stock.')
+        with st.container(border=True):
+            st.subheader('Create dispatch order')
+            with st.form('order_create',clear_on_submit=True):
+                a,b,c=st.columns([2,2,1]); ol=a.text_input('Warehouse location',max_chars=80,placeholder='WAREHOUSE-A01'); oi=b.text_input('Item code / barcode',max_chars=80); oq=c.number_input('Quantity',min_value=1,max_value=MAX_QTY,value=1,step=1)
+                submitted=st.form_submit_button('Create order',type='primary')
+            if submitted:
+                try:
+                    ref=create_order(ol,oi,oq,ss.new_order_id); ss.new_order_id=uid()
+                    say('order_notice',f'Order {ref[:12]} created. Status: Pending.'); st.rerun()
+                except ValueError as exc: say('order_notice',str(exc),True)
+                except sqlite3.Error: say('order_notice','Unable to create order. Refresh and retry.',True)
+        pending_orders=order_records('Pending')
+        if pending_orders:
+            with st.container(border=True):
+                st.subheader('Process pending order')
+                names={r[0]:f'{r[0][:12]} · {r[2]} · {r[3]} × {r[4]:,}' for r in pending_orders}
+                order_choice=st.selectbox('Choose order',list(names),format_func=lambda i:names.get(i,i),key='order_choice')
+                selected=next(r for r in pending_orders if r[0]==order_choice)
+                available=sum(r[2] for r in inventory(selected[2],selected[3]))
+                st.write(f'Available: **{available:,} units** · Order quantity: **{selected[4]:,} units**')
+                if available<selected[4]: st.warning('Insufficient stock. Receive additional units before dispatching this order.')
+                a,b=st.columns(2)
+                complete=a.button('Complete dispatch',type='primary',disabled=available<selected[4],key='complete_order',use_container_width=True)
+                cancel=b.button('Cancel pending order',key='cancel_order',use_container_width=True)
+                if complete or cancel:
+                    try:
+                        if complete: complete_order(order_choice,ss.warehouse_state['session']); say('order_notice','Dispatch completed. Stock and ERP pending records updated.')
+                        else: cancel_order(order_choice); say('order_notice','Pending order cancelled. Inventory unchanged.')
+                        st.rerun()
+                    except ValueError as exc: say('order_notice',str(exc),True)
+                    except sqlite3.Error: say('order_notice','Unable to process order. Refresh and retry.',True)
+        notice('order_notice')
+        st.subheader('Orders and dispatch history')
+        status_filter=st.selectbox('Order status',['All','Pending','Completed','Cancelled'],key='order_filter')
+        rows=order_records(status_filter)
+        st.caption(f'{len(rows):,} orders · Direct warehouse dispatches appear as completed orders.')
+        tbl([[r[0],format_timestamp(r[1]),r[2],r[3],r[4],r[5],format_timestamp(r[6]) if r[6] else '—',r[7]] for r in rows],['Order reference','Created (PKT)','Location','Item Code','Quantity','Order Status','Closed (PKT)','ERP Status'])
+    elif page=='Reports':
+        st.subheader('Daily stock report')
+        a,b,c,d=st.columns(4)
+        rd=a.date_input('Report date',value=now().date(),key='report_date',format='DD-MM-YYYY'); rl=b.text_input('Location',key='report_loc'); ri=c.text_input('Item code',key='report_item'); ra=d.selectbox('Action',['All',*ACTIONS],key='report_action')
+        try:
+            rows=daily(rd.isoformat(),rl,ri,ra)
+            rec=sum(r[4] for r in rows); dis=sum(r[5] for r in rows); close=sum(r[8] for r in rows)
+            a,b,c=st.columns(3); a.metric('Received',f'{rec:,}'); b.metric('Dispatched',f'{dis:,}'); c.metric('Closing stock',f'{close:,}')
+            tbl(visible_report(rows),REPORT_COLUMNS)
+            st.caption('Blank physical count means no count was recorded; closing stock is opening + receipts − dispatches.')
+            st.download_button('Download internal daily report',csv_bytes(REPORT_COLUMNS,visible_report(rows)),f'daily-stock-{rd.isoformat()}.csv','text/csv',key='internal_csv',on_click='ignore')
+            st.subheader('Transaction history')
+            st.markdown(recent_table_html(history(rd.isoformat(),rl,ri,ra,limit=500)),unsafe_allow_html=True)
+            st.caption('Latest 500 matching transactions.')
+        except ValueError as exc: st.error(str(exc))
+    elif page=='ERP Export':
         st.subheader('ERP export')
         st.info('Select pending transactions, preview, then authorize. CSV creation does not transmit data to an ERP.')
         pending=history(pending=True,limit=MAX_EXPORT)
@@ -535,7 +774,7 @@ def run_streamlit():
             st.button('Authorize re-download',on_click=authorize,args=(True,),key='recovery')
         st.subheader('Authorization and export audit')
         tbl(events,['Pakistan Time','Event','Details'])
-    with flow:
+    elif page=='Workflow':
         st.subheader('Warehouse workflow')
         workflow()
         st.markdown('''1. SET warehouse location and action independently.
@@ -545,7 +784,7 @@ def run_streamlit():
 5. Select pending ERP transactions, preview, obtain supervisor authorization and download the CSV.
 6. Import into an ERP separately. CSV generation alone does not mean synchronization.''')
         st.warning('Use real warehouse data only in a trusted, access-controlled environment. This application intentionally has no worker login. SQLite on Community Cloud may be reset during redeployment.')
-    with ai:
+    elif page=='AI Assistant':
         st.subheader('AI Warehouse Assistant')
         st.write('Ask questions about inventory, movement, physical counts and pending ERP transactions. The assistant can only read information.')
         if not os.getenv('GROQ_API_KEY'): st.info('Groq API key is not configured. All other warehouse features remain available.')
@@ -611,7 +850,18 @@ def self_test():
                 row=c.execute('SELECT day,ts,status FROM transactions WHERE id=?',(first,)).fetchone()
                 assert tuple(row)==('2026-12-20','2026-12-19T23:30:00+03:00','Exported')
             assert inventory()[0][2]==11
-            print('PASS: independent locks, validation, idempotency, receiving, dispatch, counting, reporting, persistence, ERP authorization, token redemption, duplicate prevention, rate limit, AI offline fallback, Pakistan time migration and visible columns.')
+            snapshot=dashboard_data(threshold=11)
+            assert snapshot['units']==11 and snapshot['low']==1 and snapshot['received']==15 and snapshot['dispatched']==4
+            assert snapshot['locations']==[['RIYADH',11]]
+            assert len(order_records('Completed'))==1  # original direct dispatch remains visible
+            pending_id=uid(); create_order('RIYADH','A101',12,pending_id)
+            reject(lambda:complete_order(pending_id,session)); assert dashboard_data()['units']==11
+            cancel_order(pending_id); assert order_records('Cancelled')[0][0]==pending_id
+            pending_id=uid(); create_order('RIYADH','A101',3,pending_id); complete_order(pending_id,session)
+            reject(lambda:complete_order(pending_id,session)); assert dashboard_data()['units']==8
+            assert len(order_records('Completed'))==2 and dashboard_data()['pending']==1
+            assert 'Transaction ID' not in recent_table_html(history())
+            print('PASS: original warehouse checks, PKT migration, dashboard aggregates, order creation/cancellation/completion, oversell and duplicate protection, ERP authorization, AI offline fallback.')
     finally:
         DB=original
         if old_pin is None: os.environ.pop('ERP_SUPERVISOR_PASSWORD',None)
